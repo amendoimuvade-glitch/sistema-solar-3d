@@ -664,8 +664,8 @@ window.addEventListener('unhandledrejection', (e)=>{
 });
 
 try {
-  renderer = new THREE.WebGLRenderer({ canvas, antialias:true, powerPreference:'high-performance' });
-  renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+  renderer = new THREE.WebGLRenderer({ canvas, antialias:!isMobile, powerPreference: isMobile ? 'low-power' : 'high-performance' });
+  renderer.setPixelRatio(Math.min(devicePixelRatio, isMobile ? 1.5 : 2));
   renderer.setSize(innerWidth, innerHeight);
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.type = THREE.PCFSoftShadowMap;
@@ -711,7 +711,7 @@ controls.maxDistance = 1200;
 /* ---------- Luzes ---------- */
 const sunLight = new THREE.PointLight(0xfff1d6, 4.0, 0, 0.35);
 sunLight.castShadow = true;
-sunLight.shadow.mapSize.set(innerWidth < 760 ? 1024 : 2048, innerWidth < 760 ? 1024 : 2048);
+sunLight.shadow.mapSize.set(SHADOW_SIZE, SHADOW_SIZE);
 sunLight.shadow.camera.near = 8;
 sunLight.shadow.camera.far = 320;
 sunLight.shadow.bias = -0.002;
@@ -721,7 +721,20 @@ scene.add(new THREE.AmbientLight(0x324a75, 0.14));
 const fill = new THREE.HemisphereLight(0x3a4f7d, 0x0a0d18, 0.12);
 scene.add(fill);
 
-/* ---------- Texturas ---------- */
+/* ---------- Texturas (com downscale automático p/ mobile) ---------- */
+const isMobile = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent) || (navigator.deviceMemory && navigator.deviceMemory <= 4) || innerWidth < 760;
+const TEX_MAX_W = isMobile ? 1024 : 2048;
+const TEX_MAX_H = isMobile ? 512 : 1024;
+const SPHERE_SEG = isMobile ? 32 : 64;
+const MOON_SEG = isMobile ? 20 : 36;
+const SKY_SEG_W = isMobile ? 32 : 48;
+const SKY_SEG_H = isMobile ? 16 : 32;
+const SHADOW_SIZE = isMobile ? 1024 : 2048;
+const STAR_COUNT = isMobile ? 3000 : 7000;
+const BELT_COUNT = isMobile ? 600 : 1600;
+const KUIPER_COUNT = isMobile ? 300 : 700;
+const ANISOTROPY = isMobile ? 2 : 8;
+
 const manager = new THREE.LoadingManager();
 const loadBar = document.getElementById('loadBar');
 const loadText = document.getElementById('loadText');
@@ -747,14 +760,30 @@ manager.onError = (u)=> {
 };
 manager.onLoad = hideLoading;
 const texLoader = new THREE.TextureLoader(manager);
+
+// Downscale via canvas — corta uso de VRAM pela metade no mobile
 function loadTex(path){
   const t = texLoader.load(path,
-    ()=>{}, // onLoad
-    ()=>{}, // onProgress
-    (err)=> manager.onError(path) // onError
+    (tex)=>{
+      if (isMobile && tex.image){
+        const img = tex.image;
+        if (img.width > TEX_MAX_W || img.height > TEX_MAX_H){
+          const cv = document.createElement('canvas');
+          const scale = Math.min(TEX_MAX_W/img.width, TEX_MAX_H/img.height);
+          cv.width = Math.round(img.width * scale);
+          cv.height = Math.round(img.height * scale);
+          const ctx = cv.getContext('2d');
+          ctx.drawImage(img, 0, 0, cv.width, cv.height);
+          tex.image = cv;
+          tex.needsUpdate = true;
+        }
+      }
+    },
+    ()=>{},
+    (err)=> manager.onError(path)
   );
   t.colorSpace = THREE.SRGBColorSpace;
-  t.anisotropy = 8;
+  t.anisotropy = ANISOTROPY;
   return t;
 }
 
@@ -762,12 +791,12 @@ function loadTex(path){
 {
   const skyTex = loadTex('textures/2k_stars_milky_way.jpg');
   const sky = new THREE.Mesh(
-    new THREE.SphereGeometry(2400, 48, 32),
+    new THREE.SphereGeometry(2400, SKY_SEG_W, SKY_SEG_H),
     new THREE.MeshBasicMaterial({ map: skyTex, side: THREE.BackSide, depthWrite:false, fog:false })
   );
   scene.add(sky);
 
-  const N = 7000;
+  const N = STAR_COUNT;
   const pos = new Float32Array(N*3), col = new Float32Array(N*3);
   const c = new THREE.Color();
   for (let i=0;i<N;i++){
@@ -792,7 +821,7 @@ const sunRecord = { id:'sol', nome:'Sol', tipo:'sol', raioKm:SUN_RADIUS_KM, cor:
 {
   const sunMat = new THREE.MeshBasicMaterial({ map: loadTex('textures/2k_sun.jpg') });
   sunMat.color.setRGB(1.6, 1.4, 1.1);
-  const sunMesh = new THREE.Mesh(new THREE.SphereGeometry(1, 64, 64), sunMat);
+  const sunMesh = new THREE.Mesh(new THREE.SphereGeometry(1, SPHERE_SEG, SPHERE_SEG), sunMat);
   sunMesh.scale.setScalar(SUN_VISUAL_R);
   sunMesh.userData.record = sunRecord;
   scene.add(sunMesh);
@@ -833,7 +862,7 @@ function atmosphereMesh(cor, escala, opacidade=1.0){
         gl_FragColor = vec4(c, 1.0) * i * o * 1.15; }`,
     blending:THREE.AdditiveBlending, side:THREE.BackSide, transparent:true, depthWrite:false
   });
-  const m = new THREE.Mesh(new THREE.SphereGeometry(escala, 48, 48), mat);
+  const m = new THREE.Mesh(new THREE.SphereGeometry(escala, SPHERE_SEG, SPHERE_SEG), mat);
   m.renderOrder = 5;
   return m;
 }
@@ -907,7 +936,7 @@ function makeLabel(record, isMoon=false){
 }
 
 function createMoon(parentRec, m, idx){
-  const geo = new THREE.SphereGeometry(1, 36, 36);
+  const geo = new THREE.SphereGeometry(1, MOON_SEG, MOON_SEG);
   let mat;
   if (m.semTex){
     mat = new THREE.MeshStandardMaterial({ color:new THREE.Color(m.cor), roughness:1 });
@@ -974,7 +1003,7 @@ PLANETS.forEach((p, pi)=>{
   } else {
     mat = new THREE.MeshStandardMaterial(matOpts);
   }
-  const mesh = new THREE.Mesh(new THREE.SphereGeometry(1, 64, 64), mat);
+  const mesh = new THREE.Mesh(new THREE.SphereGeometry(1, SPHERE_SEG, SPHERE_SEG), mat);
   mesh.castShadow = true; mesh.receiveShadow = true;
   scaled.add(mesh);
 
@@ -982,7 +1011,7 @@ PLANETS.forEach((p, pi)=>{
   let clouds = null;
   if (isEarth){
     clouds = new THREE.Mesh(
-      new THREE.SphereGeometry(1.018, 64, 64),
+      new THREE.SphereGeometry(1.018, SPHERE_SEG, SPHERE_SEG),
       new THREE.MeshStandardMaterial({ color:0xffffff, alphaMap: loadTex('textures/2k_earth_clouds.jpg'),
         transparent:true, opacity:0.5, depthWrite:false, roughness:1 })
     );
@@ -1032,7 +1061,7 @@ const kuiperGroup = new THREE.Group(); scene.add(kuiperGroup);
 {
   const rockGeo = new THREE.DodecahedronGeometry(1, 0);
   const rockMat = new THREE.MeshStandardMaterial({ color:0x9a8a76, roughness:1 });
-  const COUNT = innerWidth < 760 ? 800 : 1600;
+  const COUNT = BELT_COUNT;
   const belt = new THREE.InstancedMesh(rockGeo, rockMat, COUNT);
   const dummy = new THREE.Object3D();
   for (let i=0;i<COUNT;i++){
@@ -1049,7 +1078,7 @@ const kuiperGroup = new THREE.Group(); scene.add(kuiperGroup);
 
   const iceGeo = new THREE.DodecahedronGeometry(1, 0);
   const iceMat = new THREE.MeshStandardMaterial({ color:0xbcd4e8, roughness:1 });
-  const KCOUNT = 700;
+  const KCOUNT = KUIPER_COUNT;
   const kuiper = new THREE.InstancedMesh(iceGeo, iceMat, KCOUNT);
   for (let i=0;i<KCOUNT;i++){
     const a = Math.random()*Math.PI*2;
@@ -1069,10 +1098,10 @@ const kuiperGroup = new THREE.Group(); scene.add(kuiperGroup);
 let composer = null;
 try {
   const c = new EffectComposer(renderer);
-  c.setPixelRatio(Math.min(devicePixelRatio, 2));
+  c.setPixelRatio(Math.min(devicePixelRatio, isMobile ? 1.5 : 2));
   c.setSize(innerWidth, innerHeight);
   c.addPass(new RenderPass(scene, camera));
-  const bloomPass = new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), 0.5, 0.4, 0.85);
+  const bloomPass = new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), isMobile ? 0.3 : 0.5, 0.4, 0.85);
   c.addPass(bloomPass);
   c.addPass(new OutputPass());
   composer = c;
