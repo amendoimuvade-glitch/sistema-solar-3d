@@ -297,6 +297,9 @@
 <canvas id="scene"></canvas>
 <div id="labels"></div>
 <div id="tooltip"></div>
+<div id="webglLostMsg" style="display:none;position:fixed;inset:0;z-index:95;background:rgba(2,4,10,.92);align-items:center;justify-content:center;color:#cfe0ff;font:14px/1.7 system-ui,sans-serif;text-align:center;padding:20px">
+  <div style="max-width:480px"><h2 style="color:#ffb340">🔄 Reconectando gráficos…</h2><p>O navegador pausou a renderização 3D. Aguarde um momento — o site vai voltar automaticamente.</p></div>
+</div>
 
 <div id="loading">
   <div class="load-orbit">
@@ -650,8 +653,18 @@ const MOONS = {
 ============================================================ */
 const canvas = document.getElementById('scene');
 let renderer = null;
+let webglLost = false;
+
+// Handler global de erros — impede que erros silenciosos derrubem o loop
+window.addEventListener('error', (e)=>{
+  console.error('Erro global:', e.message, e.filename, e.lineno);
+});
+window.addEventListener('unhandledrejection', (e)=>{
+  console.error('Promise rejeitada:', e.reason);
+});
+
 try {
-  renderer = new THREE.WebGLRenderer({ canvas, antialias:true });
+  renderer = new THREE.WebGLRenderer({ canvas, antialias:true, powerPreference:'high-performance' });
   renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
   renderer.setSize(innerWidth, innerHeight);
   renderer.shadowMap.enabled = true;
@@ -659,6 +672,21 @@ try {
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
   renderer.toneMappingExposure = 1.2;
   renderer.outputColorSpace = THREE.SRGBColorSpace;
+
+  // WebGL context loss — evita tela preta permanente
+  canvas.addEventListener('webglcontextlost', (e)=>{
+    e.preventDefault();
+    webglLost = true;
+    console.warn('WebGL context lost — aguardando restore...');
+    const msg = document.getElementById('webglLostMsg');
+    if (msg) msg.style.display = 'flex';
+  });
+  canvas.addEventListener('webglcontextrestored', ()=>{
+    webglLost = false;
+    console.log('WebGL context restored.');
+    const msg = document.getElementById('webglLostMsg');
+    if (msg) msg.style.display = 'none';
+  });
 } catch (e) {
   console.error('WebGL init failed:', e);
   document.getElementById('loading').classList.add('done');
@@ -1407,12 +1435,15 @@ const pointer = new THREE.Vector2();
 const tooltip = document.getElementById('tooltip');
 let downX=0, downY=0, downT=0;
 
+const _pickHits = [];
 function pickAt(cx, cy){
   pointer.x = (cx/innerWidth)*2 - 1;
   pointer.y = -(cy/innerHeight)*2 + 1;
   raycaster.setFromCamera(pointer, camera);
-  const hits = raycaster.intersectObjects(pickables.concat([sunRecord.mesh]), false);
-  return hits.length ? hits[0].object.userData.record : null;
+  _pickHits.length = 0;
+  raycaster.intersectObjects(pickables, false, _pickHits);
+  if (!_pickHits.length && sunRecord.mesh) raycaster.intersectObject(sunRecord.mesh, false, _pickHits);
+  return _pickHits.length ? _pickHits[0].object.userData.record : null;
 }
 canvas.addEventListener('pointerdown', e=>{ downX=e.clientX; downY=e.clientY; downT=performance.now(); });
 canvas.addEventListener('pointerup', e=>{
@@ -1473,7 +1504,7 @@ document.getElementById('bodyCount').textContent =
 const clock = new THREE.Clock();
 const simDateEl = document.getElementById('simDate');
 const fpsEl = document.getElementById('fps');
-let fpsFrames = 0, fpsTime = 0, teleTimer = 0;
+let fpsFrames = 0, fpsTime = 0, teleTimer = 0, _dateTimer = 0;
 let elapsedReal = 0;
 
 function easeInOut(t){ return t<0.5 ? 2*t*t : 1-Math.pow(-2*t+2,2)/2; }
@@ -1481,6 +1512,8 @@ function easeInOut(t){ return t<0.5 ? 2*t*t : 1-Math.pow(-2*t+2,2)/2; }
 let _lastFrame = 0;
 function animate(now){
   requestAnimationFrame(animate);
+  if (webglLost) return; // pausa quando context perdido
+  if (!renderer) return; // sem renderer, não faz nada
   if (fpsLimitValue > 0){
     if (now === undefined) now = performance.now();
     if (now - _lastFrame < 1000/fpsLimitValue - 1) return;
@@ -1583,12 +1616,18 @@ function animate(now){
   updateLabels();
 
   // ----- data / telemetria -----
-  const date = new Date(BASE_DATE.getTime() + simDays*86400000);
-  simDateEl.textContent = date.toLocaleDateString('pt-BR', { day:'2-digit', month:'short', year:'numeric' });
   teleTimer += dt;
   if (teleTimer > 0.12){ teleTimer = 0; updateTelemetry(); }
 
-  if (bloomOn) {
+  // data só atualiza 2×/s (evita GC pressure)
+  _dateTimer += dt;
+  if (_dateTimer > 0.5){
+    _dateTimer = 0;
+    const date = new Date(BASE_DATE.getTime() + simDays*86400000);
+    simDateEl.textContent = date.toLocaleDateString('pt-BR', { day:'2-digit', month:'short', year:'numeric' });
+  }
+
+  if (bloomOn && composer) {
     try { composer.render(); } catch (err) { console.warn('Bloom falhou, render direto:', err); renderer.render(scene, camera); }
   } else {
     try { renderer.render(scene, camera); } catch (err) { console.warn('Render falhou:', err); }
@@ -1602,27 +1641,30 @@ function updateLabels(){
     const el = rec.labelEl; if (!el) continue;
     let visible = showLabels;
     if (rec.isMoonLabel){
-      // luas só aparecem perto do planeta-pai ou se forem o foco/seleção; a Lua da Terra aparece sempre que a Terra está perto
       const parent = rec.parent;
       bodyWorldPos(parent, _v1);
       const camD = camera.position.distanceTo(_v1);
       const nearParent = camD < parent.currentRadius*46 + 6;
       visible = visible && (nearParent || selected===rec || parent===selected);
-      if (visible) bodyWorldPos(rec, _v1); else { el.style.opacity='0'; el.style.pointerEvents='none'; continue; }
+      if (visible) bodyWorldPos(rec, _v1); else { if(el.style.opacity!=='0'){el.style.opacity='0'; el.style.pointerEvents='none';} continue; }
     } else {
       bodyWorldPos(rec, _v1);
     }
-    if (!visible){ el.style.opacity='0'; el.style.pointerEvents='none'; continue; }
+    if (!visible){ if(el.style.opacity!=='0'){el.style.opacity='0'; el.style.pointerEvents='none';} continue; }
     _proj.copy(_v1);
     const r = rec.tipo==='sol' ? SUN_VISUAL_R : bodyRadius(rec);
     _proj.y += r*1.25 + 0.4;
     _proj.project(camera);
-    if (_proj.z > 1 || _proj.z < -1){ el.style.opacity='0'; el.style.pointerEvents='none'; continue; }
+    if (_proj.z > 1 || _proj.z < -1){ if(el.style.opacity!=='0'){el.style.opacity='0'; el.style.pointerEvents='none';} continue; }
     const x = (_proj.x*0.5+0.5)*innerWidth;
     const y = (-_proj.y*0.5+0.5)*innerHeight;
-    // deslize suave: posição direta (com transform no CSS)
-    el.style.opacity = '1'; el.style.pointerEvents = 'auto';
-    el.style.transform = `translate(${x.toFixed(1)}px, ${y.toFixed(1)}px) translate(-50%,-150%)`;
+    // só escreve no DOM se mudou significativamente (evita reflow desnecessário)
+    const px = Math.round(x), py = Math.round(y);
+    if (el._lx !== px || el._ly !== py){
+      el._lx = px; el._ly = py;
+      el.style.transform = `translate(${px}px, ${py}px) translate(-50%,-150%)`;
+    }
+    if (el.style.opacity !== '1'){ el.style.opacity = '1'; el.style.pointerEvents = 'auto'; }
   }
 }
 
@@ -1718,13 +1760,13 @@ document.getElementById('setTrails').addEventListener('change', e=>{
 function createTrails(){
   bodies.filter(b=>b.tipo==='planeta').forEach(rec=>{
     if (trailGroups.has(rec.id)) return;
-    const count = 60;
+    const count = 40; // reduzido de 60 para 40 — menos draw calls
     const trailGroup = new THREE.Group();
     const color = new THREE.Color(rec.cor);
     for (let i=0;i<count;i++){
       const t = i/count;
-      const mat = new THREE.MeshBasicMaterial({ color, transparent:true, opacity: t*0.6, depthWrite:false });
-      const geo = new THREE.SphereGeometry(0.15*(1-t*0.7), 8, 8);
+      const mat = new THREE.MeshBasicMaterial({ color: color.clone(), transparent:true, opacity: t*0.5, depthWrite:false });
+      const geo = new THREE.SphereGeometry(0.12*(1-t*0.7), 6, 6); // menos polígonos
       const mesh = new THREE.Mesh(geo, mat);
       trailGroup.add(mesh);
     }
@@ -1733,15 +1775,25 @@ function createTrails(){
   });
 }
 function hideTrails(){
-  trailGroups.forEach(v=>{ scene.remove(v.group); v.group.traverse(o=>{ if(o.geometry)o.geometry.dispose(); if(o.material)o.material.dispose(); }); });
+  trailGroups.forEach(v=>{
+    scene.remove(v.group);
+    v.group.traverse(o=>{
+      if(o.geometry) o.geometry.dispose();
+      if(o.material){
+        if(Array.isArray(o.material)) o.material.forEach(m=>m.dispose());
+        else o.material.dispose();
+      }
+    });
+  });
   trailGroups.clear();
 }
+const _trailV = new THREE.Vector3(); // reutilizado — evita alocação por frame
 function updateTrails(){
   if (!trailsOn) return;
   trailGroups.forEach((v, id)=>{
     const rec = v.rec;
-    const pos = rec.mesh.getWorldPosition(new THREE.Vector3());
-    v.positions.unshift(pos.clone());
+    rec.mesh.getWorldPosition(_trailV);
+    v.positions.unshift(_trailV.clone());
     if (v.positions.length > 60) v.positions.pop();
     v.positions.forEach((p, i)=>{
       const child = v.group.children[i];
